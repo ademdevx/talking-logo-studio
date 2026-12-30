@@ -4405,7 +4405,7 @@ fn render_video(req: &RenderRequest,
     let audio_gain = req.volume;
     let mut audio_tmp: Option<PathBuf> = None;
     if let Some(ab) = &req.audio {
-        if !req.fmt.is_empty() && req.fmt != "webm" || req.save_wav {
+        { // Prepare audio for every export format, including WebM.
             let mut chans = ab.channels.clone();
             for ch in chans.iter_mut() { for v in ch.iter_mut() { *v *= audio_gain; } }
             // resample to 48 kHz for the exported wav / mp4 track (like the original)
