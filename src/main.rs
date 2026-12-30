@@ -4422,11 +4422,11 @@ fn render_video(req: &RenderRequest,
                 write_wav_file(&p, &final_buf, 16)?;
                 outputs.push(p);
             }
-            if req.fmt != "webm" {
-                let t = temp_path("render_audio", "wav");
-                write_wav_file(&t, &final_buf, 16)?;
-                audio_tmp = Some(t);
-            }
+            // Build the shared audio input for every video format. Transparent WebM
+            // must carry audio too; previously this was skipped for WebM-only exports.
+            let t = temp_path("render_audio", "wav");
+            write_wav_file(&t, &final_buf, 16)?;
+            audio_tmp = Some(t);
         }
     }
     for (job_i, transparent) in jobs.iter().enumerate() {
@@ -4445,14 +4445,23 @@ fn render_video(req: &RenderRequest,
         let mut cmd = Command::new(&ffmpeg);
         cmd.args(["-y", "-loglevel", "error",
                   "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-r", &req.fps.to_string(), "-i", "-"]);
-        if !transparent {
-            if let Some(t) = &audio_tmp {
-                cmd.args(["-i", &t.to_string_lossy()]);
-            }
+        // Add the audio input for both transparent WebM and background MP4.
+        if let Some(t) = &audio_tmp {
+            cmd.args(["-i", &t.to_string_lossy()]);
         }
         if *transparent {
-            cmd.args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-b:v", "2M",
-                      &dest.to_string_lossy()]);
+            if audio_tmp.is_some() {
+                cmd.args(["-map", "0:v:0", "-map", "1:a:0",
+                          "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+                          "-auto-alt-ref", "0", "-b:v", "2M",
+                          "-c:a", "libopus", "-b:a", "160k", "-shortest",
+                          &dest.to_string_lossy()]);
+            } else {
+                cmd.args(["-map", "0:v:0",
+                          "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+                          "-auto-alt-ref", "0", "-b:v", "2M",
+                          &dest.to_string_lossy()]);
+            }
         } else {
             if audio_tmp.is_some() {
                 cmd.args(["-map", "0:v", "-map", "1:a",
