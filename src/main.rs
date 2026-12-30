@@ -3210,7 +3210,14 @@ fn render_frame(st: &FrameState, w: usize, h: usize, bg: Option<(u8, u8, u8)>) -
                 out[o + 3] = 255;
             }
             None => {
-                out[o] = cr; out[o + 1] = cg; out[o + 2] = cb;
+                // Players that ignore alpha show the RGB underneath, so keep the
+                // empty area black (the buffer is already zeroed). The face colour
+                // extends 2 px past the shape so VP9's 2x2 chroma keeps clean edges.
+                let (px, py) = (i % w, i / w);
+                let near = c > 0.0 || (py.saturating_sub(2)..=(py + 2).min(h - 1)).any(|y| {
+                    (px.saturating_sub(2)..=(px + 2).min(w - 1)).any(|x| cov[y * w + x] > 0.0)
+                });
+                if near { out[o] = cr; out[o + 1] = cg; out[o + 2] = cb; }
                 out[o + 3] = (c * 255.0).round() as u8;
             }
         }
