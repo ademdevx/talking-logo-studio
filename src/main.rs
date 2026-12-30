@@ -4454,6 +4454,7 @@ fn render_video(req: &RenderRequest,
                 cmd.args(["-map", "0:v:0", "-map", "1:a:0",
                           "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
                           "-auto-alt-ref", "0", "-b:v", "2M",
+                          "-metadata:s:v:0", "alpha_mode=1",
                           "-c:a", "libopus", "-b:a", "160k", "-shortest",
                           &dest.to_string_lossy()]);
             } else {
