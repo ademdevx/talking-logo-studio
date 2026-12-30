@@ -4405,7 +4405,7 @@ fn render_video(req: &RenderRequest,
     let audio_gain = req.volume;
     let mut audio_tmp: Option<PathBuf> = None;
     if let Some(ab) = &req.audio {
-        { // Prepare audio for every export format, including WebM.
+        if !req.fmt.is_empty() && req.fmt != "webm" || req.save_wav {
             let mut chans = ab.channels.clone();
             for ch in chans.iter_mut() { for v in ch.iter_mut() { *v *= audio_gain; } }
             // resample to 48 kHz for the exported wav / mp4 track (like the original)
@@ -4422,11 +4422,11 @@ fn render_video(req: &RenderRequest,
                 write_wav_file(&p, &final_buf, 16)?;
                 outputs.push(p);
             }
-            // Build the shared audio input for every video format. Transparent WebM
-            // must carry audio too; previously this was skipped for WebM-only exports.
-            let t = temp_path("render_audio", "wav");
-            write_wav_file(&t, &final_buf, 16)?;
-            audio_tmp = Some(t);
+            if req.fmt != "webm" {
+                let t = temp_path("render_audio", "wav");
+                write_wav_file(&t, &final_buf, 16)?;
+                audio_tmp = Some(t);
+            }
         }
     }
     for (job_i, transparent) in jobs.iter().enumerate() {
@@ -4445,24 +4445,14 @@ fn render_video(req: &RenderRequest,
         let mut cmd = Command::new(&ffmpeg);
         cmd.args(["-y", "-loglevel", "error",
                   "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-r", &req.fps.to_string(), "-i", "-"]);
-        // Add the audio input for both transparent WebM and background MP4.
-        if let Some(t) = &audio_tmp {
-            cmd.args(["-i", &t.to_string_lossy()]);
+        if !transparent {
+            if let Some(t) = &audio_tmp {
+                cmd.args(["-i", &t.to_string_lossy()]);
+            }
         }
         if *transparent {
-            if audio_tmp.is_some() {
-                cmd.args(["-map", "0:v:0", "-map", "1:a:0",
-                          "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
-                          "-auto-alt-ref", "0", "-b:v", "2M",
-                          "-metadata:s:v:0", "alpha_mode=1",
-                          "-c:a", "libopus", "-b:a", "160k", "-shortest",
-                          &dest.to_string_lossy()]);
-            } else {
-                cmd.args(["-map", "0:v:0",
-                          "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
-                          "-auto-alt-ref", "0", "-b:v", "2M",
-                          &dest.to_string_lossy()]);
-            }
+            cmd.args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-b:v", "2M",
+                      &dest.to_string_lossy()]);
         } else {
             if audio_tmp.is_some() {
                 cmd.args(["-map", "0:v", "-map", "1:a",
