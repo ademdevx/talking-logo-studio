@@ -3532,6 +3532,14 @@ fn save_settings_file(s: &Settings) {
     let _ = std::fs::write(&p, obj.to_string_pretty());
 }
 
+fn script_path() -> PathBuf { settings_path().with_file_name("script.txt") }
+fn load_script_file() -> String { std::fs::read_to_string(script_path()).unwrap_or_default() }
+fn save_script_file(text: &str) {
+    let p = script_path();
+    if let Some(parent) = p.parent() { let _ = std::fs::create_dir_all(parent); }
+    let _ = std::fs::write(&p, text);
+}
+
 // =====================================================================================
 //  Native file dialogs via zenity/kdialog when available (the GUI also has a
 //  built-in path-entry fallback window, so dialogs work everywhere).
@@ -4780,6 +4788,8 @@ struct MoodMenu {
 struct App {
     S: Settings,
     tab: usize,
+    script: String,
+    script_size: f32,
     status: String,
     project: Option<PathBuf>,
     dirty: bool,
@@ -4859,7 +4869,7 @@ impl App {
             jx: 0.0, jy: 0.0, bob: 0.0, sw: 0.0, swd: 0.0, col: hex_rgb255(m0.col), mdx: 0.0,
         };
         Self {
-            S, tab: 0,
+            S, tab: 0, script: load_script_file(), script_size: 22.0,
             status: "Ready. Drop a voice file, press R to record, or open the Live Mic tab to clean your mic in real time.".into(),
             project: None, dirty: false, buf_dirty: false,
             audio_path: None, buf: None, audio_len: 0.0, wave8k: None, wscale: 1.0,
@@ -5882,6 +5892,7 @@ impl App {
             if let Some(mut rig) = self.live.take() { stop_live(&mut rig); }
         }
         save_settings_file(&self.S);
+        save_script_file(&self.script);
     }
 }
 
@@ -7195,6 +7206,18 @@ impl App {
         });
     }
 
+    /// A place to paste a script and read it while recording.
+    fn draw_script_tab(&mut self, ui: &mut egui::Ui) {
+        ui.add(egui::Slider::new(&mut self.script_size, 14.0..=48.0).step_by(1.0).text("Text size"));
+        ui.label(egui::RichText::new("Paste with Ctrl+V. Drag the panel's left edge to make it wider.").color(COL_FAINT).size(11.0));
+        let edit = egui::TextEdit::multiline(&mut self.script)
+            .font(egui::FontId::proportional(self.script_size))
+            .hint_text("Paste or type your script here…")
+            .desired_width(f32::INFINITY)
+            .desired_rows(14);
+        if ui.add(edit).lost_focus() { save_script_file(&self.script); }
+    }
+
     fn draw_export_tab(&mut self, ui: &mut egui::Ui) {
         card(ui, "Video", |ui| {
             ui.label(egui::RichText::new("Format").color(COL_DIM).size(12.0));
@@ -7420,7 +7443,7 @@ impl eframe::App for App {
         // ---- right: tabs ----
         egui::Panel::right("right").resizable(true).default_size(400.0).min_size(300.0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for (i, name) in ["Voice", "Audio", "Look", "Live", "Export"].iter().enumerate() {
+                for (i, name) in ["Voice", "Audio", "Look", "Live", "Script", "Export"].iter().enumerate() {
                     if pbtn(ui, name, self.tab == i).clicked() { self.tab = i; }
                 }
             });
@@ -7432,6 +7455,7 @@ impl eframe::App for App {
                     1 => self.draw_audio_tab(ui),
                     2 => self.draw_look_tab(ui),
                     3 => self.draw_live_tab(ui),
+                    4 => self.draw_script_tab(ui),
                     _ => self.draw_export_tab(ui),
                 }
             });
