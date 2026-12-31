@@ -4420,10 +4420,10 @@ fn render_video(req: &RenderRequest,
     let audio_gain = req.volume;
     let mut audio_tmp: Option<PathBuf> = None;
     if let Some(ab) = &req.audio {
-        if !req.fmt.is_empty() && req.fmt != "webm" || req.save_wav {
+        if !req.fmt.is_empty() || req.save_wav {
             let mut chans = ab.channels.clone();
             for ch in chans.iter_mut() { for v in ch.iter_mut() { *v *= audio_gain; } }
-            // resample to 48 kHz for the exported wav / mp4 track (like the original)
+            // resample to 48 kHz for the exported wav and video tracks
             let at48 = if ab.sr != 48000 {
                 AudioBuffer { sr: ab.sr, channels: chans }.resampled_to(48000, ab.nch())
             } else {
@@ -4437,11 +4437,9 @@ fn render_video(req: &RenderRequest,
                 write_wav_file(&p, &final_buf, 16)?;
                 outputs.push(p);
             }
-            if req.fmt != "webm" {
-                let t = temp_path("render_audio", "wav");
-                write_wav_file(&t, &final_buf, 16)?;
-                audio_tmp = Some(t);
-            }
+            let t = temp_path("render_audio", "wav");
+            write_wav_file(&t, &final_buf, 16)?;
+            audio_tmp = Some(t);
         }
     }
     for (job_i, transparent) in jobs.iter().enumerate() {
@@ -4460,12 +4458,14 @@ fn render_video(req: &RenderRequest,
         let mut cmd = Command::new(&ffmpeg);
         cmd.args(["-y", "-loglevel", "error",
                   "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-r", &req.fps.to_string(), "-i", "-"]);
-        if !transparent {
-            if let Some(t) = &audio_tmp {
-                cmd.args(["-i", &t.to_string_lossy()]);
-            }
+        if let Some(t) = &audio_tmp {
+            cmd.args(["-i", &t.to_string_lossy()]);
         }
         if *transparent {
+            if audio_tmp.is_some() {
+                // WebM needs Opus (or Vorbis) audio; AAC is not allowed.
+                cmd.args(["-map", "0:v", "-map", "1:a", "-c:a", "libopus", "-b:a", "192k", "-shortest"]);
+            }
             cmd.args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-b:v", "2M",
                       &dest.to_string_lossy()]);
         } else {
