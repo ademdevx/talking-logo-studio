@@ -672,7 +672,8 @@ fn limiter_offline(channels: &mut [Vec<f32>], sr: f32, ceiling_db: f32) {
     let mut g2 = g.clone();
     let back_c = (-1.0 / (la as f32 * 0.5).max(1.0)).exp();
     for i in (0..n.saturating_sub(1)).rev() {
-        g2[i] = (1.0 - back_c) * g[i] + back_c * g2[i + 1];
+        // never let the smoothed gain exceed what this sample needs
+        g2[i] = ((1.0 - back_c) * g[i] + back_c * g2[i + 1]).min(g[i]);
     }
     // release smoothing forwards
     let rel_c = env_coef(60.0, sr);
@@ -997,6 +998,8 @@ fn bs1770_block_loudness(powers: &[f32]) -> f32 {
     -0.691 + 10.0 * z.max(1e-12).log10()
 }
 
+/// Turns a block loudness back into the power it was computed from.
+fn block_power(lufs: f32) -> f32 { 10f32.powf((lufs + 0.691) / 10.0) }
 fn integrated_lufs(channels: &[Vec<f32>], sr: u32) -> Option<f32> {
     if channels.is_empty() || channels[0].is_empty() { return None; }
     // work at 48 kHz with the exact BS.1770 filter coefficients
@@ -1041,11 +1044,11 @@ fn integrated_lufs(channels: &[Vec<f32>], sr: u32) -> Option<f32> {
     if ls.is_empty() { return None; }
     let abs_gated: Vec<f32> = ls.iter().copied().filter(|&v| v > -70.0).collect();
     if abs_gated.is_empty() { return None; }
-    let prelim = bs1770_block_loudness(&abs_gated.iter().map(|&v| db_to_lin(v)).collect::<Vec<_>>());
+    let prelim = bs1770_block_loudness(&abs_gated.iter().map(|&v| block_power(v)).collect::<Vec<_>>());
     let rel_thr = prelim - 10.0;
     let final_blocks: Vec<f32> = abs_gated.iter().copied().filter(|&v| v > rel_thr).collect();
     if final_blocks.is_empty() { return Some(prelim); }
-    Some(bs1770_block_loudness(&final_blocks.iter().map(|&v| db_to_lin(v)).collect::<Vec<_>>()))
+    Some(bs1770_block_loudness(&final_blocks.iter().map(|&v| block_power(v)).collect::<Vec<_>>()))
 }
 
 /// Short-term (3 s) loudness values → LRA estimate (10th–95th percentile of gated ST).
@@ -2486,13 +2489,65 @@ struct EnhanceOptions {
     pre_gain: bool,  // bring quiet/loud recordings into the RNNoise sweet spot first
     excite: bool,    // subtle harmonic exciter ("air" presence cheap mics lack)
     declick: bool,   // gentle click cleanup before everything (original had it only as a separate effect)
+    close: bool,     // Close Mic: echo reduction, close-up tone, tighter dynamics
 }
 impl Default for EnhanceOptions {
     fn default() -> Self {
         Self { strength: "normal".to_string(), ai: true, hum: HumMode::Auto, deess: true,
                gate: false, loudnorm: Some(-16.0), classic_profile: None, mono: false,
-               pre_gain: true, excite: true, declick: true }
+               pre_gain: true, excite: true, declick: true, close: false }
     }
+}
+
+impl EnhanceOptions {
+    /// Dry, close, centred voice at YouTube loudness.
+    fn close_mic() -> Self {
+        Self { close: true, loudnorm: Some(-14.0), mono: true, ..Self::default() }
+    }
+}
+
+/// Reduces room echo: estimates the late reflections from the sound ~32 ms
+/// earlier and turns down the parts of the spectrum they dominate.
+fn dereverb_channel(x: &[f32], sr: u32) -> Vec<f32> {
+    const N: usize = 1024;
+    const HOP: usize = 256;
+    let delay = ((0.032 * sr as f32 / HOP as f32).round() as usize).max(1);
+    let decay = (-13.8 * (delay * HOP) as f32 / sr as f32 / 0.45).exp();
+    let win: Vec<f32> = (0..N).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / N as f32).cos()).collect();
+    let mut padded = vec![0.0f32; N];
+    padded.extend_from_slice(x);
+    padded.extend(vec![0.0f32; N]);
+    let mut out = vec![0.0f32; padded.len()];
+    let mut weight = vec![0.0f32; padded.len()];
+    let mut history: VecDeque<Vec<f32>> = VecDeque::new();
+    let mut gains = vec![1.0f32; N / 2 + 1];
+    let mut pos = 0usize;
+    while pos + N <= padded.len() {
+        let frame: Vec<f32> = (0..N).map(|i| padded[pos + i] * win[i]).collect();
+        let mut spec = rfft_half(&frame);
+        let power: Vec<f32> = spec.iter().map(|c| c.re * c.re + c.im * c.im).collect();
+        if history.len() >= delay {
+            let past = &history[history.len() - delay];
+            for k in 0..spec.len().min(gains.len()) {
+                let late = decay * past[k];
+                let g = (1.0 - 1.2 * late / (power[k] + 1e-12)).max(0.06).sqrt();
+                gains[k] = if g > gains[k] { g } else { 0.6 * gains[k] + 0.4 * g };
+                spec[k] = Cpx::new(spec[k].re * gains[k], spec[k].im * gains[k]);
+            }
+        }
+        history.push_back(power);
+        if history.len() > delay { history.pop_front(); }
+        let t = irfft_half(&spec, N);
+        for i in 0..N {
+            out[pos + i] += t[i] * win[i];
+            weight[pos + i] += win[i] * win[i];
+        }
+        pos += HOP;
+    }
+    (0..x.len()).map(|i| {
+        let j = i + N;
+        if weight[j] > 1e-6 { out[j] / weight[j] } else { 0.0 }
+    }).collect()
 }
 
 fn level_params(level: &str) -> (f32, f32, f32) {
@@ -2576,17 +2631,35 @@ fn enhance_buffer(buf: &AudioBuffer, opts: &EnhanceOptions) -> AudioBuffer {
         }
         chans = new_chans;
     }
+    // 4.5) Close Mic: a second gentle pass for leftover hiss, then room echo
+    if opts.close {
+        for ch in chans.iter_mut() {
+            let quieter = spectral_nr_channel(ch, 10.0, None);
+            *ch = dereverb_channel(&quieter, buf.sr);
+        }
+    }
     // 5) de-esser (soften harsh S sounds)
     if opts.deess {
         let mut d = Deesser::preset(sr, &opts.strength);
         apply_deesser_buffer(&mut chans, &mut d);
     }
     // 6) Clear-voice EQ (without repeating the 80 Hz high-pass)
-    run_biquads(&mut chans, &[
-        Coeffs::peaking(250.0, sr, 1.0, -2.0),
-        Coeffs::peaking(3500.0, sr, 1.0, 2.5),
-        Coeffs::highshelf(9000.0, sr, 1.5),
-    ]);
+    if opts.close {
+        // warmth of a near microphone, less box, more presence
+        run_biquads(&mut chans, &[
+            Coeffs::highpass(75.0, sr, 0.7071),
+            Coeffs::peaking(140.0, sr, 0.9, 2.5),
+            Coeffs::peaking(380.0, sr, 1.1, -3.5),
+            Coeffs::peaking(3200.0, sr, 0.9, 4.0),
+            Coeffs::highshelf(9000.0, sr, 2.0),
+        ]);
+    } else {
+        run_biquads(&mut chans, &[
+            Coeffs::peaking(250.0, sr, 1.0, -2.0),
+            Coeffs::peaking(3500.0, sr, 1.0, 2.5),
+            Coeffs::highshelf(9000.0, sr, 1.5),
+        ]);
+    }
     // 6.5) ENHANCEMENT: gentle harmonic exciter. Cheap mics roll off above
     // ~8–12 kHz and sound dull/boxy; adding a little soft-saturated top-end
     // energy back gives that expensive "studio mic air" without harshness.
@@ -2601,12 +2674,25 @@ fn enhance_buffer(buf: &AudioBuffer, opts: &EnhanceOptions) -> AudioBuffer {
     }
     // 7) compressor (normal preset, like the original voice_chain)
     {
-        let mut comp = Compressor::preset(sr, "normal");
+        let mut comp = if opts.close {
+            Compressor::new(sr, -24.0, 3.5, 8.0, 160.0, 2.0)
+        } else {
+            Compressor::preset(sr, "normal")
+        };
         apply_dynamics_buffer(&mut chans, &mut comp);
     }
-    // 8) optional noise gate (silences the gaps)
-    if opts.gate {
-        let mut gate = Gate::new(sr, noise_db);
+    // 8) noise gate (silences the gaps); Close Mic measures the cleaned floor
+    if opts.gate || opts.close {
+        let floor_db = if opts.close {
+            let mono = AudioBuffer { sr: buf.sr, channels: chans.clone() }.mono_mix();
+            frame_noise_floor_db(&mono, buf.sr)
+        } else { noise_db };
+        let mut gate = Gate::new(sr, floor_db);
+        if opts.close {
+            gate.thr_open = gate.thr_open.max(0.007);
+            gate.thr_close = gate.thr_open / 1.6;
+            gate.floor = 0.06;
+        }
         apply_gate_buffer(&mut chans, &mut gate, sr);
     }
     // 9) loudness: one fixed gain to the target, exactly like classic two-pass loudnorm
@@ -2620,7 +2706,15 @@ fn enhance_buffer(buf: &AudioBuffer, opts: &EnhanceOptions) -> AudioBuffer {
         }
     }
     // 10) look-ahead limiter at -1 dB
-    limiter_offline(&mut chans, sr, -1.0);
+    limiter_offline(&mut chans, sr, if opts.close { -1.5 } else { -1.0 });
+    // Close Mic: the limiter takes a little level away, so top it up once
+    if opts.close {
+        if let (Some(target), Some(lufs)) = (opts.loudnorm, integrated_lufs(&chans, buf.sr)) {
+            let g = db_to_lin((target - lufs).clamp(0.0, 6.0));
+            for ch in chans.iter_mut() { for v in ch.iter_mut() { *v *= g; } }
+            limiter_offline(&mut chans, sr, -1.5);
+        }
+    }
     if opts.mono && chans.len() > 1 {
         let mono = AudioBuffer { sr: buf.sr, channels: chans }.mono_mix();
         chans = vec![mono];
@@ -3386,7 +3480,7 @@ impl JsonParser {
 #[derive(Clone)]
 struct Settings {
     mood: String, inten: f64, sens: f64, vol: f64,
-    start: String, dur: String, clean: bool, cstr: String, cnoise: String, cut: bool,
+    start: String, dur: String, clean: bool, closemic: bool, cstr: String, cnoise: String, cut: bool,
     fmt: String, aspect: String, size: String, fps: String, bgsel: String, bghex: String, wav: bool,
     outdir: String, colmode: String, colhex: String, lead: String, loop_: bool,
     mic: String, tlmood: String, fxlevel: String, ai: bool, nr: f64, eqpre: String,
@@ -3400,7 +3494,7 @@ impl Default for Settings {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         Self {
             mood: "neutral".into(), inten: 1.0, sens: 1.0, vol: 1.0,
-            start: "0".into(), dur: "10".into(), clean: false, cstr: "normal".into(),
+            start: "0".into(), dur: "10".into(), clean: false, closemic: false, cstr: "normal".into(),
             cnoise: "2".into(), cut: false,
             fmt: "webm".into(), aspect: "square".into(), size: "1080".into(), fps: "30".into(),
             bgsel: "Black".into(), bghex: "#00b140".into(), wav: false,
@@ -3416,6 +3510,7 @@ impl Default for Settings {
 }
 impl Settings {
     fn f(&self, s: &str, default: f64) -> f64 { s.trim().parse().unwrap_or(default) }
+    fn voice_on(&self) -> bool { self.clean || self.closemic }
     fn start_s(&self) -> f32 { self.f(&self.start, 0.0) as f32 }
     fn dur_s(&self) -> f32 { self.f(&self.dur, 10.0) as f32 }
     fn fps_u(&self) -> u32 { (self.f(&self.fps, 30.0) as u32).max(1) }
@@ -3433,6 +3528,7 @@ impl Settings {
         put(&mut pairs, "start", Json::Str(self.start.clone()));
         put(&mut pairs, "dur", Json::Str(self.dur.clone()));
         put(&mut pairs, "clean", Json::Bool(self.clean));
+        put(&mut pairs, "closemic", Json::Bool(self.closemic));
         put(&mut pairs, "cstr", Json::Str(self.cstr.clone()));
         put(&mut pairs, "cnoise", Json::Str(self.cnoise.clone()));
         put(&mut pairs, "cut", Json::Bool(self.cut));
@@ -3476,6 +3572,7 @@ impl Settings {
         if let Some(v) = s("start").and_then(|v| v.as_str()) { self.start = v; }
         if let Some(v) = s("dur").and_then(|v| v.as_str()) { self.dur = v; }
         if let Some(v) = s("clean").and_then(|v| v.as_bool()) { self.clean = v; }
+        if let Some(v) = s("closemic").and_then(|v| v.as_bool()) { self.closemic = v; }
         if let Some(v) = s("cstr").and_then(|v| v.as_str()) { self.cstr = v; }
         if let Some(v) = s("cnoise").and_then(|v| v.as_str()) { self.cnoise = v; }
         if let Some(v) = s("cut").and_then(|v| v.as_bool()) { self.cut = v; }
@@ -3514,7 +3611,7 @@ impl Settings {
 const SETTINGS_SAVE_KEYS: &[&str] = &[
     "mic", "outdir", "fmt", "aspect", "size", "fps", "bgsel", "bghex", "colmode", "colhex",
     "lead", "cstr", "fxlevel", "ai", "nr", "eqpre", "normt", "view", "inten", "sens", "vol",
-    "prev", "pvlen", "live_gain_db", "live_hum", "live_auto_level",
+    "prev", "pvlen", "live_gain_db", "live_hum", "live_auto_level", "closemic",
 ];
 fn settings_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
@@ -4572,7 +4669,8 @@ fn run_selftest() -> i32 {
         println!("output: loudness {:?} LUFS, peak {:.1} dBFS, true peak {:.1} dBFS",
             m.lufs.map(|v| (v * 10.0).round() / 10.0), m.peak_db, m.tp_db);
     }
-    let ok = noise_db < -8.0 && speech_after > 0.02;
+    // noise relative to speech, so overall loudness does not affect the result
+    let ok = noise_db - speech_db < -8.0 && speech_after > 0.02;
     println!("{}", if ok { "SELF-TEST PASSED" } else { "SELF-TEST FAILED" });
     if ok { 0 } else { 1 }
 }
@@ -5339,7 +5437,7 @@ impl App {
             self.stop_playback();
             return;
         }
-        if self.S.clean {
+        if self.S.voice_on() {
             self.pending_sel_play = None;
             self.ensure_clean(AfterClean::Play);
             return;
@@ -5357,7 +5455,7 @@ impl App {
             _ => { self.status = "Select some audio first: drag over the waveform.".into(); return; }
         };
         self.stop_playback();
-        if self.S.clean {
+        if self.S.voice_on() {
             self.pending_sel_play = sel;
             self.ensure_clean(AfterClean::PlaySelection);
             return;
@@ -5370,13 +5468,14 @@ impl App {
     // ---------- clean-my-voice-first cache ----------
     fn clean_key(&self) -> String {
         let frames = self.buf.as_ref().map(|b| b.frames()).unwrap_or(0);
-        format!("{:?}|{}|{}|{}|{}", self.audio_path, frames, self.S.cstr, self.S.cnoise, self.S.ai)
+        format!("{:?}|{}|{}|{}|{}|{}", self.audio_path, frames, self.S.cstr, self.S.cnoise, self.S.ai, self.S.closemic)
     }
     fn enhance_opts_from_settings(&self, buf: &AudioBuffer) -> EnhanceOptions {
         let mut o = EnhanceOptions::default();
         o.strength = self.S.cstr.clone();
         o.ai = self.S.ai;
-        if !self.S.ai {
+        if self.S.closemic { o = EnhanceOptions::close_mic(); o.ai = self.S.ai; }
+        if !o.ai {
             let cnoise = self.S.f(&self.S.cnoise, 0.0) as f32;
             o.classic_profile = if cnoise > 0.05 { Some((0.0, cnoise)) } else { quietest_range(buf, 0.6) };
         }
@@ -5703,7 +5802,7 @@ impl App {
             return;
         }
         if self.recorder.is_some() { self.status = "Stop recording first.".into(); return; }
-        if self.S.clean {
+        if self.S.voice_on() {
             self.ensure_clean(AfterClean::ExportVideo);
             return;
         }
@@ -5725,7 +5824,7 @@ impl App {
         let (width, height) = mood_dims(self.S.size_u(), &self.S.aspect);
         let n_frames = (d * fps as f32).max(1.0) as usize;
         let segment = source.slice(s, s + d);
-        let audio_opt = if self.buf.is_some() || self.S.clean { Some(segment.clone()) } else { None };
+        let audio_opt = if self.buf.is_some() || self.S.voice_on() { Some(segment.clone()) } else { None };
         let env = envelope_from_buffer(&segment, 0.0, d, fps, self.S.sens as f32);
         let track = self.track_rel(s);
         let states = build_states(&self.S.mood.clone(), n_frames, Some(&env), 1,
@@ -5755,7 +5854,7 @@ impl App {
         });
     }
     fn export_audio_to(&mut self, path: PathBuf) {
-        if self.S.clean {
+        if self.S.voice_on() {
             self.ensure_clean(AfterClean::ExportAudio(path));
             return;
         }
@@ -5903,7 +6002,7 @@ impl App {
             match self.rx.try_recv() {
                 Ok(Msg::EditDone { result, timemap, clear_markers, new_mood_at, turn_off_clean, label }) => {
                     self.busy = false;
-                    if turn_off_clean { self.S.clean = false; }
+                    if turn_off_clean { self.S.clean = false; self.S.closemic = false; }
                     match result {
                         Ok(buf) => self.finish_edit(buf, timemap, clear_markers, new_mood_at, label),
                         Err(e) => {
@@ -6047,7 +6146,7 @@ impl App {
         self.playhead = t.clamp(0.0, self.t_current());
     }
     fn restart_main_playback(&mut self) {
-        if self.S.clean {
+        if self.S.voice_on() {
             if let Some((_, b)) = self.cache_clean.clone() {
                 self.start_play_with(&b, None);
                 return;
@@ -6967,6 +7066,12 @@ impl App {
         });
         ui.add_space(8.0);
         card(ui, "Clean voice", |ui| {
+            if switch_w(ui, &mut self.S.closemic, "Close Mic") {
+                self.dirty = true;
+                if self.S.closemic { self.ensure_clean(AfterClean::Play); }
+            }
+            ui.label(egui::RichText::new(
+                "Very clean, direct voice for YouTube: removes hum and noise, reduces room echo, centres you and aims for -14 LUFS. Overrides the settings below.").color(COL_DIM).size(11.5));
             if switch_w(ui, &mut self.S.clean, "Enhance my voice ⓘ") {
                 self.dirty = true;
                 if self.S.clean { self.ensure_clean(AfterClean::Play); }
@@ -7435,7 +7540,7 @@ impl eframe::App for App {
                     let m = self.mood_at(self.playhead);
                     ui.label(egui::RichText::new(format!("Mood here: {m}")).color(COL_DIM).size(11.5));
                 });
-                if self.S.clean {
+                if self.S.voice_on() {
                     ui.label(egui::RichText::new("Playing the cleaned voice.").color(COL_FAINT).size(11.0));
                 }
             });
@@ -7545,6 +7650,7 @@ fn print_usage() {
     println!("  --secs <sec>         length to render");
     println!("  --bg <color>         black | white | green | blue | #rrggbb (MP4 only)");
     println!("  --clean              run the voice cleanup chain first");
+    println!("  --closemic           Close Mic: very clean, direct voice (-14 LUFS)");
     println!("  --gain <db>          soundtrack gain");
     println!("  --intensity <0..3>   expression intensity");
     println!("  --sensitivity <0..2> mouth sensitivity");
@@ -7569,6 +7675,7 @@ fn batch_main(args: &[String]) -> i32 {
     let mut inten = 1.0f32;
     let mut sens = 1.0f32;
     let mut clean = false;
+    let mut closemic = false;
     let mut wav = false;
     let mut i = 2usize;
     while i < args.len() {
@@ -7600,6 +7707,7 @@ fn batch_main(args: &[String]) -> i32 {
             "--intensity" => inten = next(&mut i).parse().unwrap_or(1.0),
             "--sensitivity" => sens = next(&mut i).parse().unwrap_or(1.0),
             "--clean" => clean = true,
+            "--closemic" => closemic = true,
             "--wav" => wav = true,
             "--help" | "-h" => { print_usage(); return 0; }
             other => {
@@ -7614,7 +7722,8 @@ fn batch_main(args: &[String]) -> i32 {
         Ok(b) => b,
         Err(e) => { eprintln!("Could not decode {}: {e}", path.display()); return 1; }
     };
-    let buf = if clean { enhance_buffer(&raw, &EnhanceOptions::default()) } else { raw };
+    let buf = if closemic { enhance_buffer(&raw, &EnhanceOptions::close_mic()) }
+        else if clean { enhance_buffer(&raw, &EnhanceOptions::default()) } else { raw };
     let total = buf.seconds();
     let end = secs.map(|s| (start + s).min(total)).unwrap_or(total);
     if end - start <= 0.05 {
